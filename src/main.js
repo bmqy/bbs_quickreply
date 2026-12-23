@@ -60,32 +60,109 @@ app.mount(
             $appRoot.style.padding = '15px 15px 0';
             $editorBody.appendChild($appRoot);
         }
-        // Discourse
-        const mountToReplyControl = ($rc) => {
-            $appRoot.style.padding = '15px 15px 0';
-            safeInsertBefore($rc, $appRoot, $rc.childNodes[2], '#reply-control');
-            const repositionObserver = new MutationObserver(() => {
-                const $popupContainer = $rc.querySelector('.composer-popup-container');
-                if ($popupContainer && $popupContainer.nextSibling !== $appRoot) {
-                    repositionObserver.disconnect();
-                    $popupContainer.parentNode.insertBefore($appRoot, $popupContainer.nextSibling);
-                }
-            });
-            repositionObserver.observe($rc, { childList: true });
+        // Discourse（linux.do 等）
+        // 新版回复框改版后，编辑区 .reply-area 只在 composer 打开后才创建，
+        // 需要持续观察并把工具条挂载到 .reply-area 内部、.reply-to（话题行）下方与 .wmd-controls（输入框）上方。
+        let discourseResizeObserver = null;
+        let lastPanelHeight = '';
+        const setPanelHeightVar = (heightPx) => {
+            if (lastPanelHeight === heightPx) {
+                return;
+            }
+            lastPanelHeight = heightPx;
+            document.documentElement.style.setProperty('--bqr-panel-height', heightPx);
         };
-        const $replyControl = document.querySelector('#reply-control');
-        if ($replyControl) {
-            mountToReplyControl($replyControl);
-        } else {
-            const discourseObserver = new MutationObserver(() => {
-                const $rc = document.querySelector('#reply-control');
-                if ($rc) {
-                    discourseObserver.disconnect();
-                    mountToReplyControl($rc);
+        const updatePanelHeightVar = () => {
+            const inReplyArea = Boolean($appRoot.closest('#reply-control .reply-area'));
+            const height = inReplyArea ? $appRoot.offsetHeight : 0;
+            setPanelHeightVar(`${height}px`);
+        };
+        const findDiscourseMountTarget = ($replyArea) => {
+            // 优先挂在 .reply-area 内 .wmd-controls 之前：
+            // 位于 .reply-to（话题行）下方、编辑区上方，并通过样式把顶部分割线移至工具条下沿，横跨全宽且不破坏分栏布局
+            const $wmdControls = $replyArea.querySelector('.wmd-controls');
+            if ($wmdControls && $wmdControls.parentNode && $wmdControls !== $appRoot && !$appRoot.contains($wmdControls)) {
+                return { parent: $wmdControls.parentNode, anchor: $wmdControls, label: '.wmd-controls' };
+            }
+            // 兜底：若站点改版移除 .wmd-controls，退回到编辑器节点或底栏之前
+            const fallbackSelectors = [
+                '.d-editor',
+                '.d-editor-container',
+                '.d-editor-textarea-column',
+                '.d-editor-textarea-wrapper',
+                '.ProseMirror-container',
+                '.ProseMirror',
+                'textarea.d-editor-input',
+                '.composer-footer',
+                '.submit-panel',
+            ];
+            for (const selector of fallbackSelectors) {
+                const $anchor = $replyArea.querySelector(selector);
+                if ($anchor && $anchor.parentNode && $anchor !== $appRoot && !$appRoot.contains($anchor)) {
+                    return { parent: $anchor.parentNode, anchor: $anchor, label: selector };
                 }
+            }
+            return { parent: $replyArea, anchor: null, label: '.reply-area' };
+        };
+        const mountToReplyControl = ($rc) => {
+            if (!discourseResizeObserver && typeof ResizeObserver === 'function') {
+                discourseResizeObserver = new ResizeObserver(updatePanelHeightVar);
+                discourseResizeObserver.observe($appRoot);
+            }
+            if ($appRoot.style.padding) {
+                $appRoot.style.padding = '';
+            }
+            // 打开状态：工具条放到 .reply-area 内输入框上方，不占用编辑区高度。
+            const $replyArea = $rc.querySelector('.reply-area');
+            if ($replyArea) {
+                const { parent: $targetParent, anchor: $anchor, label } = findDiscourseMountTarget($replyArea);
+                $appRoot.classList.remove('quickReplyDiscourseOuter');
+                $appRoot.classList.add('quickReplyDiscourseInner');
+                if ($appRoot.parentNode === $targetParent
+                    && $appRoot.nextElementSibling === ($anchor || null)) {
+                    updatePanelHeightVar();
+                    return;
+                }
+                safeInsertBefore($targetParent, $appRoot, $anchor, label);
+                updatePanelHeightVar();
+                return;
+            }
+            // 关闭/草稿状态：composer 高度为 0（或 45px 窄栏），面板挂在外层容器上（打开后会被重新挂载）
+            $appRoot.classList.remove('quickReplyDiscourseInner');
+            $appRoot.classList.add('quickReplyDiscourseOuter');
+            if ($appRoot.parentNode !== $rc || $rc.firstElementChild !== $appRoot) {
+                safeInsertBefore($rc, $appRoot, $rc.firstChild, '#reply-control');
+            }
+            setPanelHeightVar('0px');
+        };
+        let discourseRc = null;
+        let discourseScheduled = false;
+        const tryMountDiscourse = () => {
+            const $rc = (discourseRc && discourseRc.isConnected)
+                ? discourseRc
+                : document.querySelector('#reply-control');
+            if (!$rc) {
+                discourseRc = null;
+                return;
+            }
+            discourseRc = $rc;
+            mountToReplyControl($rc);
+        };
+        tryMountDiscourse();
+        const discourseObserver = new MutationObserver(() => {
+            if (!discourseRc || !discourseRc.isConnected) {
+                discourseRc = null;
+            }
+            if (discourseScheduled) {
+                return;
+            }
+            discourseScheduled = true;
+            requestAnimationFrame(() => {
+                discourseScheduled = false;
+                tryMountDiscourse();
             });
-            discourseObserver.observe(document.body, { childList: true, subtree: true });
-        }
+        });
+        discourseObserver.observe(document.body, { childList: true, subtree: true });
         // v2ex.com
         const $replyBox = document.querySelector('#reply-box');
         if ($replyBox) {

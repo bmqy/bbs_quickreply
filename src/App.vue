@@ -429,16 +429,112 @@ function enterMarkdownItReply() {
         document.querySelector('.md-editor button.submit').click()
     }
 };
-// Discourse：设置Discourse编辑器内容
-function enterDiscourseEmberReply() {
-    let $emberTextarea = document.querySelector('textarea.ember-text-area.d-editor-input');
-    if($emberTextarea){
-        $emberTextarea.value = currentReply.value;
-        $emberTextarea.dispatchEvent(new Event('change'));
+// Discourse：读取页面上下文里的 Ember 服务和新版编辑器节点
+function getDiscoursePageContext() {
+    const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+    const ctx = { composer: null, appEvents: null, textarea: null, richEditor: null };
+    try {
+        const container = pageWindow.Discourse && pageWindow.Discourse.__container__;
+        if (container && typeof container.lookup === 'function') {
+            ctx.composer = container.lookup('service:composer');
+            ctx.appEvents = container.lookup('service:app-events');
+        }
+    } catch (err) {
+        proxy.$tools.log('[Discourse] 获取页面服务失败', err);
     }
-    if(submitNow.value && !useAI.value && currentReply.value){
-        document.querySelector('.submit-panel button.btn.create').click();
-        currentReply.value = '';
+    ctx.textarea = document.querySelector('#reply-control textarea.d-editor-input');
+    ctx.richEditor = document.querySelector('#reply-control .ProseMirror.d-editor-input');
+    return ctx;
+}
+// Discourse：走 composer service 写草稿，富文本（ProseMirror）和 markdown 都适用
+function writeDiscourseReplyByModel(ctx, text) {
+    const model = ctx.composer && ctx.composer.model;
+    if(!model || typeof model.set !== 'function') {
+        return false;
+    }
+    // 草稿条/保存中状态下编辑区还没渲染，等它真正展开再写入
+    if(model.composeState != 'open' && model.composeState != 'fullscreen') {
+        return false;
+    }
+    model.set('reply', text);
+    // 刷新草稿长度、提交按钮可用性（等价于用户敲键盘后的 keyUp）
+    if(typeof ctx.composer.typed === 'function') {
+        ctx.composer.typed();
+    }
+    return true;
+}
+// Discourse：直接操作编辑器节点（拿不到 composer service 时的兜底）
+function writeDiscourseReplyByDom(ctx, text) {
+    if(ctx.textarea) {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+        if(!setValue || !setValue.set) {
+            return false;
+        }
+        ctx.textarea.focus();
+        setValue.set.call(ctx.textarea, text);
+        ctx.textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        ctx.textarea.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+    }
+    if(ctx.richEditor) {
+        ctx.richEditor.focus();
+        document.execCommand('selectAll', false, null);
+        document.execCommand('insertText', false, text);
+        return true;
+    }
+    return false;
+}
+function writeDiscourseReply(ctx, text) {
+    return writeDiscourseReplyByModel(ctx, text) || writeDiscourseReplyByDom(ctx, text);
+}
+// Discourse：点击回复按钮
+function clickDiscourseSubmit() {
+    const $submit = document.querySelector('#reply-control .submit-panel button.btn-primary.create')
+        || document.querySelector('#reply-control .submit-panel button.btn.create')
+        || document.querySelector('#reply-control button.create');
+    if(!$submit || $submit.classList.contains('disabled') || $submit.disabled) {
+        return false;
+    }
+    $submit.click();
+    return true;
+}
+function discourseDelay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+// Discourse：设置Discourse编辑器内容（2026 改版后回复框默认是 ProseMirror 富文本，没有 textarea）
+let discourseEntering = false;
+async function enterDiscourseEmberReply() {
+    const replyText = currentReply.value;
+    if(!replyText || discourseEntering) {
+        return;
+    }
+    discourseEntering = true;
+    try {
+        // 回复框是点开“回复”后才异步创建的，重试等待最多 5 秒
+        let ctx = getDiscoursePageContext();
+        let entered = writeDiscourseReply(ctx, replyText);
+        for(let i = 0; !entered && i < 34; i++) {
+            await discourseDelay(150);
+            ctx = getDiscoursePageContext();
+            entered = writeDiscourseReply(ctx, replyText);
+        }
+        if(!entered) {
+            proxy.$tools.log('[Discourse] 未找到可用的回复框，插入失败');
+            proxy.$message.warning('未找到回复框，请先点击回帖的“回复”按钮打开编辑框');
+            return;
+        }
+        if(submitNow.value && !useAI.value && currentReply.value){
+            if(!clickDiscourseSubmit()) {
+                proxy.$message.warning('回复框已填写，但提交按钮尚不可用，请稍后重试');
+                return;
+            }
+            currentReply.value = '';
+        }
+    } catch (err) {
+        proxy.$tools.log('[Discourse] 插入回帖异常', err);
+        proxy.$message.error('插入回帖失败：' + (err.message || err));
+    } finally {
+        discourseEntering = false;
     }
 };
 // v2ex：设置编辑器内容
@@ -774,10 +870,13 @@ function injectQuickAddButtons() {
                 return;
             }
 
-            // 找到回复内容容器
+            // 找到回复内容容器：帖子正文是 .cooked（.d-editor-input 只存在于回复框，不能用于帖子）
             let $postContent = replyElement.querySelector('.topic-body .cooked');
             if(!$postContent) {
                 $postContent = replyElement.querySelector('.cooked');
+            }
+            if(!$postContent) {
+                $postContent = replyElement.querySelector('.post__contents, .contents');
             }
 
             if($postContent) {
@@ -1091,11 +1190,36 @@ watch(fwin_replyLoaded, (n)=>{
     outline: none;
 }
 
-:global(#reply-control.open) {
-    height: calc(var(--composer-height) + 65px) !important;
+/* Discourse（linux.do 等）新版回复框：
+   工具条挂在 .reply-area 内 .reply-to 下方、.wmd-controls 上方，并将原 .reply-to 下边框下移至工具条底部 */
+@media screen and (min-width: 40rem) {
+    :global(#reply-control.open:not(.draft):not(.saving):not(.fullscreen)) {
+        height: calc(var(--composer-height, 255px) + var(--bqr-panel-height, 0px)) !important;
+    }
 }
-:global(#reply-control .reply-area) {
-    height: calc(100% - 11px - 80px) !important;
+/* 隐藏 .reply-to 原有下边框，由紧随其后的快捷回帖工具条承接输入框顶部边框 */
+:global(#reply-control .reply-area > .reply-to:has(+ .quickReplyDiscourseInner)) {
+    border-bottom: 0 !important;
+    padding-bottom: 4px;
+}
+/* Discourse 内部挂载的工具条：保持不收缩、与 .reply-to / 输入框 / 底栏左右 16px 对齐 */
+:global(#reply-control .quickReplyDiscourseInner) {
+    flex: 0 0 auto;
+    padding: 4px 16px 8px;
+    border-bottom: 1px solid var(--content-border-color, #e9e9e9);
+}
+:global(#reply-control .quickReplyDiscourseInner .reply-form-inline) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 6px;
+}
+:global(#reply-control .quickReplyDiscourseInner .reply-form-inline .el-form-item) {
+    margin-bottom: 0;
+}
+/* 回复框关闭（或草稿条/保存中的窄栏状态）时，挂在外层的工具条不展示 */
+:global(#reply-control > .quickReplyDiscourseOuter) {
+    display: none;
 }
 
 .app-dialog-foot {
